@@ -173,7 +173,7 @@ function showBlocker() {
 }
 if (IS_PHONE) document.addEventListener("DOMContentLoaded", () => { const k = document.getElementById("kbdHint"); if (k) k.style.display = "none"; });
 if (!IS_PHONE) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showBlocker); else showBlocker(); }
-let uploaded = new Set(), upQueue = [], upBusy = false, creds = null;
+let uploaded = new Set(), redo = new Set(), upQueue = [], upBusy = false, creds = null;
 let live = null, recState = "idle", autoT = null;
 let roll = null, name = "", idx = 0, batch = 0, status = {}, db, stream, ctx, recording = false, chunks = [], proc, src, lastBlob = null;
 
@@ -220,15 +220,17 @@ $("goBtn").onclick = async () => {
     roll = j.roll; name = j.name; creds = { id, pw };
     UNLOCKED_BATCHES = j.unlocked || 1;
     uploaded = new Set(j.uploaded || []);
+    redo = new Set(j.redo || []);   // sentences the coordinator asked to record again
     if (j.gender) P[roll] = { g: j.gender, a: j.age };
     try { localStorage.setItem("rs_login", JSON.stringify({ id, pw })); } catch (e) {}
     $("who").innerHTML = name + " · Speaker ID " + spk() + ' · <a href="#" id="logout" style="color:var(--mut)">Log out</a>';
     $("logout").onclick = e => { e.preventDefault(); try { localStorage.removeItem("rs_login"); } catch (x) {} location.reload(); };
     await loadStatus();
-    Object.keys(status).forEach(k => { if (status[k] === "pass" && !uploaded.has(+k)) queueUpload(+k); });
+    Object.keys(status).forEach(k => { if (status[k] === "pass" && !uploaded.has(+k) && !redo.has(+k)) queueUpload(+k); });
     // Progress also comes from the server: sentences already uploaded count as done,
     // even on a new browser / after the phone cleared its storage.
     uploaded.forEach(i => { if (status[i] !== "pass") status[i] = "pass"; });
+    redo.forEach(i => { status[i] = "fail"; });   // must be recorded again (shown red)
     $("vLogin").classList.add("hidden"); $("vCheck").classList.remove("hidden");
   } catch (e) { toast(e.message === "Failed to fetch" ? "No internet connection" : e.message); }
   btn.disabled = false; btn.textContent = "Log in";
@@ -330,6 +332,7 @@ function analyse(pcm) {
   if (trail < QC.MIN_SIL) err.push("You stopped too fast. Stay silent after the last word until it stops by itself.");
   if (clip > 5 || pk > QC.PEAK_MAX) err.push("Too loud. Hold the phone a little further away (about 20 cm) or speak a bit softer.");
   else if (pk < QC.PEAK_MIN || srms < QC.SPEECH_RMS_MIN) err.push("Voice too quiet. Hold the phone closer (10–15 cm), with the bottom of the phone (the microphone) towards your mouth, and speak a little louder. The phone volume button does not change this.");
+  if (np > QC.NOISE_PEAK_MAX) err.push("Background noise detected. Turn off fans/AC/TV, stay still, and record again in a quiet room.");
   return { err, out, m: { peak: pk, speechRms: srms, noisePeak: np, lead: +lead.toFixed(2), trail: +trail.toFixed(2), dur: +(out.length / SR).toFixed(2) } };
 }
 
@@ -406,6 +409,7 @@ function renderGrid() {
   let done = 0; for (let i = from; i < to; i++) if (status[i] === "pass") done++;
   const all = done === to - from;
   $("exportBtn").disabled = !all;
+  if (redo.size) { $("exportTxt").textContent = "⚠ " + redo.size + " sentence(s) must be recorded again because of background noise (red boxes). Please record them in a quiet room."; return; }
   $("exportTxt").textContent = all ? "All sentences in this batch passed and are sent automatically. You can also download a ZIP copy."
     : `${done} / ${to - from} passed. Good recordings are sent automatically (yellow = still uploading).`;
 }
@@ -420,7 +424,8 @@ async function goTo(i) {
   const saved = await dbGet(roll + "|" + i);
   lastBlob = saved ? new Blob([saved.wav], { type: "audio/wav" }) : null;
   $("playBtn").disabled = !lastBlob;
-  if (saved) showQc({ pass: saved.pass, err: saved.err || [], m: saved.m });
+  if (redo.has(i)) { const q = $("qc"); q.className = "qc fail"; q.innerHTML = "✗ Please record this sentence again: background noise was found in your earlier recording. Turn off fans/AC and record in a quiet room."; }
+  else if (saved) showQc({ pass: saved.pass, err: saved.err || [], m: saved.m });
   else if (uploaded.has(i)) { const q = $("qc"); q.className = "qc pass"; q.innerHTML = "✓ Already recorded and saved online. Record again only if you want to replace it."; }
   else showQc(null);
   renderBatches(); renderGrid();
@@ -470,6 +475,7 @@ async function finish(auto) {
   const buf = a.out ? wav(a.out) : wav(pcm);
   await dbPut(roll + "|" + idx, { wav: buf, pass, err: a.err, m: a.m || null, t: Date.now() });
   status[idx] = pass ? "pass" : "fail";
+  if (pass) redo.delete(idx);
   uploaded.delete(idx);
   if (pass) queueUpload(idx);
   lastBlob = new Blob([buf], { type: "audio/wav" }); $("playBtn").disabled = false;
