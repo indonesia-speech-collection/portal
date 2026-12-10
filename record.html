@@ -144,11 +144,11 @@ const QC = {
   SPEECH_RMS_MIN: 650,                 // below this = "speech energy too low"
   NOISE_PEAK_MAX: 250,                 // background noise peak (client limit 300)
   ROOM_NOISE_MAX: 200,                 // room check
-  KEEP_SIL: 0.5,                       // seconds of silence kept before/after speech (client max 1.5)
+  KEEP_SIL: 0.6,                       // seconds of silence kept before/after speech (client max 1.5)
   MIN_SIL: 0.3,                        // at least this much silence must exist before and after speech
   PRE_ROLL: 1000,                      // ms of silence recorded before "Speak now"
   POST_ROLL: 700,                      // ms recorded after pressing Stop
-  AUTO_STOP: 1300,                     // ms of silence after speech that stops the recording automatically
+  AUTO_STOP: 1800,                     // ms of silence after speech that stops the recording automatically
   VOICE_RMS: 0.02,                     // live voice detection threshold (float RMS)
   TARGET_PEAK: 12000, MAX_GAIN: 4,     // auto level for quiet phone mics
   MIN_SPEECH: 0.6                      // seconds
@@ -176,7 +176,7 @@ function showBlocker() {
 }
 if (IS_PHONE) document.addEventListener("DOMContentLoaded", () => { const k = document.getElementById("kbdHint"); if (k) k.style.display = "none"; });
 if (!IS_PHONE) { if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showBlocker); else showBlocker(); }
-let uploaded = new Set(), redo = new Set(), upQueue = [], upBusy = false, creds = null;
+let redoWhy = {}, uploaded = new Set(), redo = new Set(), upQueue = [], upBusy = false, creds = null;
 let live = null, recState = "idle", autoT = null;
 let roll = null, name = "", idx = 0, batch = 0, status = {}, db, stream, ctx, recording = false, chunks = [], proc, src, lastBlob = null;
 
@@ -235,6 +235,9 @@ $("goBtn").onclick = async () => {
     UNLOCKED_BATCHES = j.unlocked || 1;
     uploaded = new Set(j.uploaded || []);
     redo = new Set(j.redo || []);   // sentences the coordinator asked to record again
+    redoWhy = {};
+    if (redo.size) fetch(SCRIPT_URL + "?" + new URLSearchParams({ action: "redoinfo", id, pw, dev: DEV }).toString())
+      .then(r => r.json()).then(x => { if (x && x.ok) { redoWhy = x.why || {}; if (redo.has(idx)) goTo(idx); } }).catch(() => {});
     if (j.gender) P[roll] = { g: j.gender, a: j.age };
     try { localStorage.setItem("rs_login", JSON.stringify({ id, pw })); } catch (e) {}
     $("who").innerHTML = name + " · Speaker ID " + spk() + ' · <a href="#" id="logout" style="color:var(--mut)">Log out</a>';
@@ -322,10 +325,12 @@ function analyse(pcm) {
   // End of speech: use a level close to the live detector that stops the recording (QC.VOICE_RMS),
   // so soft room noise / breathing after the last word is not mistaken for speech ("You stopped too fast").
   const thrEnd = Math.max(thr, Math.round(QC.VOICE_RMS * 32767 * 0.5));
-  let a = -1, b = -1; for (let f = 0; f < n; f++) { if (rms[f] > thr && a < 0) a = f; if (rms[f] > thrEnd) b = f; }
-  if (a >= 0 && b < a) for (let f = n - 1; f >= a; f--) if (rms[f] > thr) { b = f; break; }
+  // b = last frame of any voice (low threshold) -> used for cutting, so soft last syllables are never cut off.
+  // bEnd = last clearly loud frame -> used only for the "stopped too fast" check.
+  let a = -1, b = -1, bEnd = -1; for (let f = 0; f < n; f++) { if (rms[f] > thr) { if (a < 0) a = f; b = f; } if (rms[f] > thrEnd) bEnd = f; }
+  if (bEnd < a) bEnd = b;
   if (a < 0 || (b - a + 1) * F / SR < QC.MIN_SPEECH) return { err: ["No clear voice detected. Please read the sentence."] };
-  const s0 = a * F, s1 = (b + 1) * F, margin = Math.round(0.2 * SR);
+  const s0 = a * F, s1 = (b + 1) * F, s1End = (bEnd + 1) * F, margin = Math.round(0.2 * SR);
   const keep = Math.round(QC.KEEP_SIL * SR);
   const t0 = Math.max(0, s0 - keep), t1 = Math.min(pcm.length, s1 + keep);
   // Noise is measured only on the silence that stays in the final file (like the client's QC).
@@ -345,10 +350,10 @@ function analyse(pcm) {
     for (let i = 0; i < out.length; i++) out[i] = Math.max(-32768, Math.min(32767, Math.round(out[i] * g)));
     pk = Math.round(pk * g); srms = Math.round(srms * g); np = Math.round(np * g);
   }
-  const lead = (s0 - t0) / SR, trail = (t1 - s1) / SR;
+  const lead = (s0 - t0) / SR, trail = (t1 - s1) / SR, trailEnd = (t1 - s1End) / SR;
   const err = [];
   if (lead < QC.MIN_SIL) err.push("You started speaking too early. Wait until the button turns green (SPEAK NOW).");
-  if (trail < QC.MIN_SIL) err.push("You stopped too fast. Stay silent after the last word until it stops by itself.");
+  if (trailEnd < QC.MIN_SIL) err.push("You stopped too fast. Stay silent after the last word until it stops by itself.");
   if (clip > 5 || pk > QC.PEAK_MAX) err.push("Too loud. Hold the phone a little further away (about 20 cm) or speak a bit softer.");
   else if (pk < QC.PEAK_MIN || srms < QC.SPEECH_RMS_MIN) err.push("Voice too quiet. Hold the phone closer (10–15 cm), with the bottom of the phone (the microphone) towards your mouth, and speak a little louder. The phone volume button does not change this.");
   if (np > QC.NOISE_PEAK_MAX) err.push("Background noise detected. Turn off fans/AC/TV, stay still, and record again in a quiet room.");
@@ -428,7 +433,7 @@ function renderGrid() {
   let done = 0; for (let i = from; i < to; i++) if (status[i] === "pass") done++;
   const all = done === to - from;
   $("exportBtn").disabled = !all;
-  if (redo.size) { $("exportTxt").textContent = "⚠ " + redo.size + " sentence(s) must be recorded again because of background noise (red boxes). Please record them in a quiet room."; return; }
+  if (redo.size) { $("exportTxt").textContent = "⚠ " + redo.size + " sentence(s) must be recorded again (red boxes). Tap a red box to see what was wrong and listen to your earlier recording."; return; }
   $("exportTxt").textContent = all ? "All sentences in this batch passed and are sent automatically. You can also download a ZIP copy."
     : `${done} / ${to - from} passed. Good recordings are sent automatically (yellow = still uploading).`;
 }
@@ -443,11 +448,37 @@ async function goTo(i) {
   const saved = await dbGet(roll + "|" + i);
   lastBlob = saved ? new Blob([saved.wav], { type: "audio/wav" }) : null;
   $("playBtn").disabled = !lastBlob;
-  if (redo.has(i)) { const q = $("qc"); q.className = "qc fail"; q.innerHTML = "✗ Please record this sentence again: background noise was found in your earlier recording. Turn off fans/AC and record in a quiet room."; }
+  if (redo.has(i)) {
+    const q = $("qc"); q.className = "qc fail";
+    const why = redoWhy[i] ? esc(redoWhy[i]) : "The client asked for this sentence to be recorded again.";
+    q.innerHTML = "✗ Please record this sentence again.<br><b>What was wrong:</b> " + why +
+      '<div style="margin-top:8px"><button class="ghost" id="oldBtn">▶ Listen to your earlier recording</button></div>' +
+      '<div class="mut" style="margin-top:6px">Listen first, then read at a natural pace, say every word fully, and wait 1 second before stopping.</div>';
+    $("oldBtn").onclick = () => playOld(i);
+  }
   else if (saved) showQc({ pass: saved.pass, err: saved.err || [], m: saved.m });
   else if (uploaded.has(i)) { const q = $("qc"); q.className = "qc pass"; q.innerHTML = "✓ Already recorded and saved online. Record again only if you want to replace it."; }
   else showQc(null);
   renderBatches(); renderGrid();
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+let oldAudio = null;
+async function playOld(i) {
+  const b = $("oldBtn"); if (!b || !creds) return;
+  if (oldAudio) { oldAudio.pause(); oldAudio = null; }
+  b.disabled = true; b.textContent = "Loading…";
+  try {
+    const q = new URLSearchParams({ action: "audio", id: creds.id, pw: creds.pw, dev: DEV, no: i });
+    const x = await (await fetch(SCRIPT_URL + "?" + q.toString())).json();
+    if (!x.ok) throw new Error(x.msg || "Could not load the earlier recording");
+    const bin = atob(x.b64), u8 = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
+    oldAudio = new Audio(URL.createObjectURL(new Blob([u8], { type: x.mime || "audio/wav" })));
+    oldAudio.onended = () => { const bb = $("oldBtn"); if (bb) bb.textContent = "▶ Listen again"; };
+    await oldAudio.play();
+    b.textContent = "♪ Playing…";
+  } catch (e) { toast(e.message === "Failed to fetch" ? "No internet connection" : e.message); b.textContent = "▶ Listen to your earlier recording"; }
+  b.disabled = false;
 }
 function showQc(r) {
   const q = $("qc");
